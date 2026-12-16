@@ -245,7 +245,7 @@ class KeyService : Service() {
                     g.writeDescriptor(d)
                 }
             }
-            status.value = status.value.copy(connected = true)
+            KeyService.status.value = KeyService.status.value.copy(connected = true)
             pke.linkReset()
             handshake()
         }
