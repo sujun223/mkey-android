@@ -82,8 +82,30 @@ class KeyService : Service() {
     private var readCount = 0
     private var lastWriteAt = 0L
     private var scanning = false
+    private var directFails = 0
+    private var dropCount = 0
+    private var lastDropAt = 0L
+    private var reconnectDelay = 1500L
+    private var handshakeTry = 0
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var pke: PkeEngine
+
+    // 写入串行化：安卓的 GATT 一次只允许一个操作在飞，并发写会直接失败
+    private val writeQueue = ArrayDeque<ByteArray>()
+    private var writing = false
+    private var descPending = false
+
+    private val handshakeWatch = object : Runnable {
+        override fun run() {
+            if (randkey.isNotEmpty()) return
+            if (handshakeTry < 4) {
+                sendHandshake()
+            } else {
+                log("模块一直没回随机码，重连一次")
+                forceReconnect()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -127,7 +149,7 @@ class KeyService : Service() {
         }
         val n = NotificationCompat.Builder(this, CH)
             .setContentTitle("M KEY")
-            .setContentText(if (status.value.ready) "已连接 ${status.value.name}" else "正在寻找车辆…")
+            .setContentText(if (status.value.ready) "已连接 ${status.value.name}" else "正在连接车辆…")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -149,13 +171,13 @@ class KeyService : Service() {
             return
         }
         val addr = prefs.lastDeviceAddr
-        if (addr.isNotEmpty()) {
+        if (addr.isNotEmpty() && directFails < 2) {
             try {
                 val dev = a.getRemoteDevice(addr)
-                connect(dev)
+                connect(dev, true)
                 return
             } catch (e: Exception) {
-                log("记住的设备打不开，改为扫描")
+                log("上次的设备地址打不开，改扫描")
             }
         }
         startScan()
@@ -172,7 +194,13 @@ class KeyService : Service() {
         scanning = true
         log("开始扫描模块")
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        scanner.startScan(null, settings, scanCb)
+        try {
+            scanner.startScan(null, settings, scanCb)
+        } catch (e: Exception) {
+            scanning = false
+            log("扫描起不来：${e.message}")
+            return
+        }
         handler.postDelayed({ stopScan() }, 12_000)
     }
 
@@ -190,9 +218,9 @@ class KeyService : Service() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val name = try { result.device.name } catch (e: SecurityException) { null }
             if (Kd.isKeyModule(name) && result.rssi > -95) {
-                log("扫到 ${name}，连接")
+                log("扫到 ${name ?: "模块"}，连接")
                 stopScan()
-                connect(result.device)
+                connect(result.device, false)
             }
         }
 
@@ -202,52 +230,89 @@ class KeyService : Service() {
         }
     }
 
-    private fun connect(device: BluetoothDevice) {
+    private fun connect(device: BluetoothDevice, direct: Boolean) {
         val nm = try { device.name } catch (e: SecurityException) { device.address }
-        log("连接 $nm")
-        status.value = status.value.copy(name = nm ?: device.address)
+        log("连接 ${nm ?: device.address}" + if (direct) "（上次的设备）" else "")
+        prefs.lastDeviceAddr = device.address
+        status.value = status.value.copy(name = nm ?: device.address, connected = false, ready = false)
         gatt = try {
-            device.connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE)
+            // autoConnect=false：主动连接更快，模块也不会在等待期被系统挂起
+            device.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         } catch (e: Exception) {
             log("连接异常：${e.message}")
             null
         }
+        handler.postDelayed({
+            if (gatt != null && !status.value.connected) {
+                log("连接超时，重来")
+                forceReconnect()
+            }
+        }, 8_000)
     }
 
     private val gattCb = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                directFails = 0
                 log("已连接，读服务")
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                log("断开：$status")
-                onLost()
+                log("断开：$status" + if (status == 19) "（模块主动断开）" else "")
+                onLost(status)
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             val s = g.getService(SVC)
             if (s == null) {
-                log("没找到钥匙服务，模块可能被别的 App 占着")
+                log("没找到钥匙服务，可能被别的设备占着")
+                forceReconnect()
                 return
             }
             writeChar = s.getCharacteristic(WRITE)
             notifyChar = s.getCharacteristic(NOTIFY)
             if (writeChar == null) {
                 log("没找到可写特征值")
+                forceReconnect()
                 return
-            }
-            notifyChar?.let { c ->
-                g.setCharacteristicNotification(c, true)
-                c.getDescriptor(CCCD)?.let { d ->
-                    d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    g.writeDescriptor(d)
-                }
             }
             KeyService.status.value = KeyService.status.value.copy(connected = true)
             pke.linkReset()
-            handshake()
+            randkey = ""
+            handshakeTry = 0
+            // 先开通知（等回调），再握手：两件事不能同时抢 GATT 通道
+            val c = notifyChar
+            if (c == null) {
+                sendHandshake()
+            } else {
+                g.setCharacteristicNotification(c, true)
+                val d = c.getDescriptor(CCCD)
+                if (d == null) {
+                    log("没有通知开关，直接握手")
+                    sendHandshake()
+                } else {
+                    descPending = true
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    } else {
+                        d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        g.writeDescriptor(d)
+                    }
+                }
+            }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            descPending = false
+            log("通知已开（$status）")
+            sendHandshake()
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            writing = false
+            if (status != 0) log("写入返回 $status，继续发下一帧")
+            pumpWrite()
         }
 
         @Deprecated("Deprecated in Java")
@@ -265,7 +330,7 @@ class KeyService : Service() {
         status.value = status.value.copy(rssi = rssi)
         pke.update(rssi)
         if (readCount % 6 == 0 && status.value.ready && System.currentTimeMillis() - lastWriteAt > 5_000) {
-            write(Kd.resetFrame(Kd.passwordFor(status.value.name)))
+            enqueueWrite(Kd.resetFrame(Kd.passwordFor(status.value.name)))
         }
     }
 
@@ -285,17 +350,20 @@ class KeyService : Service() {
 
     // ---------- 协议 ----------
 
-    private fun handshake() {
+    private fun sendHandshake() {
+        if (gatt == null) return
+        handshakeTry++
         val pwd = Kd.passwordFor(status.value.name)
-        log("握手（密码 $pwd）")
-        write(Kd.resetFrame(pwd))
+        log("握手（密码 $pwd）第 $handshakeTry 次")
+        enqueueWrite(Kd.resetFrame(pwd))
+        handler.removeCallbacks(handshakeWatch)
+        if (randkey.isEmpty() && handshakeTry < 5) handler.postDelayed(handshakeWatch, 1_800)
     }
 
     private fun handle(data: ByteArray?) {
-        if (data == null) return
+        if (data == null || data.isEmpty()) return
         val hexIn = Kd.bytesToHex(data)
-        // 非 0x55 开头的多半是模块对 OEPKE/PKESET 这类 ASCII 指令的回话，单独记一行
-        if (data.isNotEmpty() && data[0] != 0x55.toByte()) {
+        if (data[0] != 0x55.toByte()) {
             val txt = String(data, Charsets.UTF_8).trim()
             if (txt.isNotEmpty() && txt.all { it.code in 32..126 }) log("模块原文：$txt") else log("模块回包(非文本) $hexIn")
         }
@@ -323,6 +391,7 @@ class KeyService : Service() {
             if (cmd == "10" && trcd == "04" && mode == "00" && msg.length >= 6) {
                 randkey = msg
                 randkeyAt = System.currentTimeMillis()
+                handler.removeCallbacks(handshakeWatch)
                 log("拿到随机码 $randkey")
                 markReady()
                 pendingCmd?.let { c ->
@@ -340,6 +409,7 @@ class KeyService : Service() {
             status.value = status.value.copy(ready = true, connected = true)
             handler.removeCallbacks(rssiLoop)
             handler.post(rssiLoop)
+            log("握手完成，链路可用")
         }
         pushModulePKE()
     }
@@ -349,21 +419,22 @@ class KeyService : Service() {
         val u = PkeEngine.rssiForMeters(prefs.unlockMeters.toDouble())
         val l = PkeEngine.rssiForMeters(prefs.lockMeters.toDouble())
         log("PKE 开，阈值 $u/$l")
-        write("OEPKE,1#\r\n".toByteArray())
-        handler.postDelayed({ write("PKESET,1,$u,$l\r\n".toByteArray()) }, 200)
+        enqueueWrite("OEPKE,1#\r\n".toByteArray())
+        handler.postDelayed({ enqueueWrite("PKESET,1,$u,$l\r\n".toByteArray()) }, 300)
     }
 
     fun sendCommand(sub: String) {
         if (!status.value.ready) {
             pendingCmd = sub
-            log("还没就绪，${Sub.title(sub)} 排队等握手")
+            log("还没就绪，${Sub.title(sub)} 排队，连上立刻发")
             ensureConnected()
+            if (randkey.isEmpty() && gatt != null && !descPending) sendHandshake()
             return
         }
         if (System.currentTimeMillis() - randkeyAt > 1_200) {
             pendingCmd = sub
-            log("随机码过期，重新握手")
-            handshake()
+            log("随机码过期，重新握手再发")
+            sendHandshake()
             return
         }
         fire(sub)
@@ -372,22 +443,69 @@ class KeyService : Service() {
     private fun fire(sub: String) {
         val frame = Kd.commandFrame(randkey, sub)
         log("下发 ${Sub.title(sub)} → ${Kd.bytesToHex(frame)}")
-        write(frame)
+        enqueueWrite(frame)
     }
 
-    private fun write(bytes: ByteArray) {
+    private fun enqueueWrite(bytes: ByteArray) {
+        if (writeQueue.size > 12) writeQueue.removeFirst()
+        writeQueue.addLast(bytes)
+        pumpWrite()
+    }
+
+    private fun pumpWrite() {
+        if (writing || descPending) return
         val g = gatt ?: return
         val c = writeChar ?: return
-        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        c.value = bytes
-        g.writeCharacteristic(c)
+        val data = writeQueue.removeFirstOrNull() ?: return
+        writing = true
+        val ok = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                g.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+            } else {
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                c.value = data
+                g.writeCharacteristic(c)
+            }
+        } catch (e: Exception) {
+            log("写入异常：${e.message}")
+            false
+        }
         lastWriteAt = System.currentTimeMillis()
+        if (!ok) {
+            writing = false
+            writeQueue.addFirst(data)
+            handler.postDelayed({ pumpWrite() }, 200)
+        }
     }
 
     // ---------- 生命周期 ----------
 
-    private fun onLost() {
+    private fun forceReconnect() {
+        val g = gatt
+        gatt = null
+        writeChar = null
+        notifyChar = null
+        writing = false
+        descPending = false
+        writeQueue.clear()
+        rx.setLength(0)
+        randkey = ""
+        status.value = status.value.copy(connected = false, ready = false)
+        pke.linkReset()
+        try {
+            g?.disconnect()
+            g?.close()
+        } catch (e: Exception) {
+            // ignore
+        }
         handler.removeCallbacks(rssiLoop)
+        handler.removeCallbacks(handshakeWatch)
+        handler.postDelayed({ ensureConnected() }, 800)
+    }
+
+    private fun onLost(gattStatus: Int) {
+        handler.removeCallbacks(rssiLoop)
+        handler.removeCallbacks(handshakeWatch)
         try {
             gatt?.close()
         } catch (e: Exception) {
@@ -396,17 +514,38 @@ class KeyService : Service() {
         gatt = null
         writeChar = null
         notifyChar = null
+        writing = false
+        descPending = false
+        writeQueue.clear()
         rx.setLength(0)
         randkey = ""
-        pendingCmd = null
         status.value = status.value.copy(connected = false, ready = false)
         pke.linkReset()
-        handler.postDelayed({ ensureConnected() }, 2_000)
+
+        val now = System.currentTimeMillis()
+        if (now - lastDropAt > 30_000) dropCount = 0
+        dropCount++
+        lastDropAt = now
+        if (gattStatus == 19) directFails++
+        if (dropCount == 4) log("连着掉线：确认 iPhone 上的 M KEY 已退出，模块只允许一条连接")
+        if (dropCount >= 6) {
+            directFails = 2
+            log("多次掉线，改为重新扫描")
+        }
+
+        val delay = reconnectDelay
+        reconnectDelay = (reconnectDelay * 2).coerceAtMost(8_000)
+        handler.postDelayed({
+            if (gatt == null) ensureConnected()
+        }, delay)
     }
 
     private fun cleanup() {
         handler.removeCallbacksAndMessages(null)
         stopScan()
+        writing = false
+        descPending = false
+        writeQueue.clear()
         try {
             gatt?.disconnect()
             gatt?.close()
@@ -425,6 +564,6 @@ class KeyService : Service() {
     private fun log(s: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val old = status.value
-        status.value = old.copy(logs = (listOf("$ts  $s") + old.logs).take(120))
+        status.value = old.copy(logs = (listOf("$ts  $s") + old.logs).take(160))
     }
 }
